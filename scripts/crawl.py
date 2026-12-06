@@ -13,6 +13,9 @@ import json
 import logging
 import re
 import time
+from collections import Counter
+from dataclasses import dataclass, field
+from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urldefrag, urljoin, urlparse
@@ -31,91 +34,177 @@ DATE_RE = re.compile(r"\b(\d{1,2})\s+([A-Za-z]{3,9})\s+(\d{4})\b")
 
 
 # ---------------------------------------------------------------- fetching
+@dataclass
+class CrawlStats:
+    counts: Counter = field(default_factory=Counter)
+    responses: Counter = field(default_factory=Counter)
+    pages: list = field(default_factory=list)
+    stop: str = "max_pages"
+
+
+def retry_after_seconds(value):
+    if not value:
+        return 0
+    if value.isascii() and value.isdigit():
+        return int(value)
+    try:
+        return max(0, parsedate_to_datetime(value).timestamp() - time.time())
+    except (ValueError, TypeError, OverflowError):
+        return 0
+
+
+class FetchFailure(Exception):
+    def __init__(self, reason, url):
+        super().__init__(f"{reason}: {url}")
+        self.reason = reason
+
+
 class PoliteFetcher:
-    def __init__(self, user_agent: str, delay: float, timeout: int, retries: int):
+    def __init__(self, user_agent, delay, timeout, retries, stats=None):
+        if retries < 1:
+            raise ValueError("retries harus positif")
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": user_agent})
         self.user_agent, self.delay = user_agent, delay
         self.timeout, self.retries = timeout, retries
-        self._robots: dict[str, RobotFileParser] = {}
-        self._last: dict[str, float] = {}
+        self.stats = stats or CrawlStats()
+        self._robots = {}
+        self._next_request = {}
+        self._last = {}
 
-    def _robots_for(self, url: str) -> RobotFileParser:
-        p = urlparse(url)
-        origin = f"{p.scheme}://{p.netloc}"
+    def _request(self, url, origin, delay, stage):
+        for attempt in range(1, self.retries + 1):
+            ready = max(self._next_request.get(origin, 0), self._last.get(origin, 0) + delay)
+            wait = ready - time.monotonic()
+            # Defer long server cooldowns to a later run.
+            if self._next_request.get(origin, 0) - time.monotonic() > 60:
+                raise FetchFailure("server_cooldown", url)
+            if wait > 0:
+                time.sleep(wait)
+            self._last[origin] = time.monotonic()
+            try:
+                response = self.session.get(url, timeout=self.timeout, allow_redirects=False)
+            except requests.RequestException:
+                reason = "network_error"
+                retry_after = 0
+            else:
+                status = response.status_code
+                self.stats.responses[f"{stage}:{status}"] += 1
+                if status != 429 and not 500 <= status <= 599:
+                    return response
+                reason = f"http_{status}"
+                retry_after = retry_after_seconds(response.headers.get("Retry-After"))
+            self._next_request[origin] = time.monotonic() + max(3 * attempt, retry_after)
+            log.warning("%s %s attempt=%d/%d", reason, url, attempt, self.retries)
+            if reason == "network_error":
+                self.stats.responses[f"{stage}:network_error"] += 1
+        raise FetchFailure(reason, url)
+
+    def _rules(self, origin):
         if origin not in self._robots:
+            url = origin + "/robots.txt"
             rp = RobotFileParser()
             try:
-                r = self.session.get(f"{origin}/robots.txt", timeout=self.timeout)
-                if r.status_code == 200:
-                    rp.parse(r.text.splitlines())
-                elif r.status_code in (401, 403):
-                    rp.disallow_all = True
-                else:                      # 404 dll: tidak ada aturan
+                response = self._request(url, origin, self.delay, "robots")
+                if response.status_code == 200:
+                    rp.parse(response.text.splitlines())
+                elif response.status_code == 404:
                     rp.allow_all = True
-            except requests.RequestException:
-                rp.disallow_all = True     # konservatif: jika tidak bisa cek, jangan crawl
-            self._robots[origin] = rp
-            log.info("robots.txt %s dimuat", origin)
-        return self._robots[origin]
+                else:
+                    raise FetchFailure(f"http_{response.status_code}", url)
+            except FetchFailure as exc:
+                self._robots[origin] = FetchFailure("robots_" + exc.reason, url)
+            else:
+                self._robots[origin] = rp
+        rules = self._robots[origin]
+        if isinstance(rules, FetchFailure):
+            raise rules
+        return rules
 
-    def allowed(self, url: str) -> bool:
-        return self._robots_for(url).can_fetch(self.user_agent, url)
-
-    def _wait(self, url: str) -> None:
-        p = urlparse(url)
-        origin = f"{p.scheme}://{p.netloc}"
-        rp = self._robots_for(url)
-        delay = max(self.delay, float(rp.crawl_delay(self.user_agent) or 0))
-        gap = time.time() - self._last.get(origin, 0)
-        if gap < delay:
-            time.sleep(delay - gap)
-        self._last[origin] = time.time()
-
-    def get(self, url: str) -> str | None:
-        if not self.allowed(url):
-            log.warning("DILARANG robots.txt, dilewati: %s", url)
-            return None
-        for attempt in range(1, self.retries + 1):
-            self._wait(url)
-            try:
-                r = self.session.get(url, timeout=self.timeout)
-                if r.status_code == 200:
-                    r.encoding = r.encoding or r.apparent_encoding
-                    return r.text
-                if r.status_code in (429, 500, 502, 503, 504):
-                    time.sleep(5 * attempt)   # backoff
-                    continue
-                log.warning("HTTP %s: %s", r.status_code, url)
-                return None
-            except requests.RequestException as e:
-                log.warning("Gagal (%s) percobaan %d: %s", e, attempt, url)
-                time.sleep(3 * attempt)
-        return None
+    def fetch(self, url, stage):
+        visited = set()
+        while url not in visited and len(visited) < 6:
+            visited.add(url)
+            parsed = urlparse(url)
+            if parsed.scheme not in ("http", "https") or not parsed.netloc:
+                raise FetchFailure("invalid_redirect", url)
+            origin = f"{parsed.scheme}://{parsed.netloc}"
+            rules = self._rules(origin)
+            if not rules.can_fetch(self.user_agent, url):
+                raise FetchFailure("robots_denied", url)
+            delay = max(self.delay, rules.crawl_delay(self.user_agent) or 0)
+            response = self._request(url, origin, delay, stage)
+            if response.is_redirect:
+                url = urldefrag(urljoin(url, response.headers["Location"]))[0]
+                continue
+            if response.status_code != 200:
+                raise FetchFailure(f"http_{response.status_code}", url)
+            response.encoding = response.encoding or response.apparent_encoding
+            return response.text, url
+        raise FetchFailure("redirect_loop_or_limit", url)
 
 
-# --------------------------------------------------------------- discovery
-def discover(fetcher: PoliteFetcher, src: dict):
-    """Telusuri halaman daftar, hasilkan URL artikel unik secara berurutan."""
+def discover(fetcher, src):
+    """Yield unique URLs; keep per-page evidence even when --limit stops iteration."""
+    stats = fetcher.stats
     pattern = re.compile(src["article_url_regex"])
-    seen: set[str] = set()
+    path_pattern = re.compile(src.get("discovery_path_regex", ".*"))
+    seen = set()
     start = src.get("start_page", 1)
-    for page in range(start, start + src.get("max_pages", 50)):
-        list_url = src["list_url_template"].format(page=page)
-        html = fetcher.get(list_url)
-        if html is None:
+    step = src.get("page_step", 1)
+    maximum = src.get("max_pages", 50)
+    patience = src.get("max_stalled_pages", 2)
+    if min(step, maximum, patience) < 1 or start < 0:
+        raise ValueError("Konfigurasi pagination tidak valid")
+    stalled = 0
+    stats.counts["pages_planned"] = maximum
+    for i in range(maximum):
+        page = start + i * step
+        url = src["list_url_template"].format(page=page)
+        entry = {"page": page, "url": url}
+        stats.pages.append(entry)
+        try:
+            html, final_url = fetcher.fetch(url, "list")
+        except FetchFailure as exc:
+            reason = exc.reason
+            stats.counts["pages_failed"] += 1
+            entry["result"] = reason
+            if reason not in ("network_error", "http_404") and not reason.startswith("http_5"):
+                stats.stop = reason
+                break
+        else:
+            stats.counts["pages_ok"] += 1
+            new = []
+            matches = 0
+            list_format = src.get("list_format")
+            if list_format in ("sitemap", "rss"):
+                xml = BeautifulSoup(html, "xml")
+                selector = "url > loc" if list_format == "sitemap" else "item > link"
+                links = (loc.get_text(strip=True) for loc in xml.select(selector))
+            else:
+                soup = BeautifulSoup(html, "lxml")
+                links = (link["href"] for link in soup.select(src.get("article_link_selector", "a[href]")))
+            for link in links:
+                candidate = urldefrag(urljoin(final_url, link))[0]
+                if not pattern.match(candidate) or not path_pattern.search(urlparse(candidate).path):
+                    stats.counts["links_unmatched"] += 1
+                    continue
+                matches += 1
+                if candidate not in seen:
+                    seen.add(candidate)
+                    new.append(candidate)
+            stats.counts["links_matched"] += matches
+            stats.counts["urls_unique"] += len(new)
+            reason = "new_links" if new else ("repeated_links" if matches else "no_matches")
+            entry.update(result=reason, matched=matches, new=len(new), article_urls=new)
+            if new:
+                stalled = 0
+                yield from new
+                continue
+        stalled += 1
+        if stalled >= patience:
+            stats.stop = "stalled_pages"
             break
-        soup = BeautifulSoup(html, "lxml")
-        new = []
-        for a in soup.find_all("a", href=True):
-            u = urldefrag(urljoin(list_url, a["href"]))[0]
-            if pattern.match(u) and u not in seen:
-                seen.add(u)
-                new.append(u)
-        log.info("halaman %d: %d URL baru", page, len(new))
-        if not new:          # halaman kosong/berulang -> selesai
-            break
-        yield from new
 
 
 # ------------------------------------------------------------- extraction
@@ -148,14 +237,29 @@ def meta(soup: BeautifulSoup, key: str) -> str | None:
     return tag["content"].strip() if tag and tag.get("content") else None
 
 
+class MissingArticleBody(ValueError):
+    pass
+
+
+def publication_metadata(soup, src):
+    date_element = soup.select_one(src["date_selector"]) if src.get("date_selector") else None
+    author_element = soup.select_one(src["author_selector"]) if src.get("author_selector") else None
+    published = parse_date([date_element.get_text(" ", strip=True)]) if date_element else None
+    author = author_element.get_text(" ", strip=True) if author_element else None
+    return published, author or None
+
+
 def extract(html: str, url: str, src: dict) -> dict:
     soup = BeautifulSoup(html, "lxml")
     h1 = soup.select_one(src.get("title_selector", "h1"))
     title = h1.get_text(" ", strip=True) if h1 else meta(soup, "og:title")
 
-    date = parse_date(s.strip() for s in h1.find_all_next(string=True, limit=15)) if h1 else None
+    date, author = publication_metadata(soup, src)
+    if date is None and h1:
+        date = parse_date(s.strip() for s in h1.find_all_next(string=True, limit=15))
     labels = src.get("labels", {})
-    author = labeled_value(soup, labels["author"]) if "author" in labels else None
+    if author is None and "author" in labels:
+        author = labeled_value(soup, labels["author"])
     reviewed_raw = labeled_value(soup, labels["reviewed"]) if "reviewed" in labels else None
 
     node = None
@@ -163,7 +267,9 @@ def extract(html: str, url: str, src: dict) -> dict:
         node = soup.select_one(sel)
         if node:
             break
-    node = node or soup.body
+    if node is None and src.get("require_article_body"):
+        raise MissingArticleBody("Selector isi artikel tidak ditemukan")
+    node = node or soup.body or soup
     for sel in src.get("remove_selectors", []):
         for t in node.select(sel):
             t.decompose()
@@ -202,45 +308,90 @@ def extract(html: str, url: str, src: dict) -> dict:
 
 
 # -------------------------------------------------------------------- main
+def resume_key(url, src):
+    if src.get("equivalent_www_host"):
+        parsed = urlparse(url)
+        return parsed._replace(netloc=parsed.netloc.removeprefix("www.")).geturl()
+    return url
+
+
 def crawl_source(name: str, cfg: dict, limit: int | None) -> None:
     d = cfg["defaults"]
     src = {**cfg["sources"][name], "_name": name}
-    fetcher = PoliteFetcher(d["user_agent"], d["delay_seconds"], d["timeout"], d["retries"])
-
+    stats = CrawlStats()
+    c = stats.counts
+    fetcher = PoliteFetcher(d["user_agent"], d["delay_seconds"], d["timeout"], d["retries"], stats)
     out = Path(d["out_dir"]) / f"{name}.jsonl"
     cache = Path(d["html_cache_dir"]) / name
+    reports = Path(d.get("report_dir", out.parent.parent / "crawl_reports"))
+    reports.mkdir(parents=True, exist_ok=True)
     out.parent.mkdir(parents=True, exist_ok=True)
     cache.mkdir(parents=True, exist_ok=True)
-
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    report = reports / f"{name}-{stamp}.json"
     done = set()
-    if out.exists():
-        done = {json.loads(l)["url"] for l in out.open(encoding="utf-8")}
-    log.info("[%s] sudah ada %d artikel (resume)", name, len(done))
-
-    n_new = 0
-    with out.open("a", encoding="utf-8") as f:
-        for url in discover(fetcher, src):
-            if url in done:
-                continue
-            if limit is not None and n_new >= limit:
-                break
-            cache_file = cache / f"{hashlib.sha1(url.encode()).hexdigest()[:12]}.html"
-            if cache_file.exists():
-                html = cache_file.read_text(encoding="utf-8")
-            else:
-                html = fetcher.get(url)
-                if html is None:
+    try:
+        if out.exists():
+            with out.open(encoding="utf-8") as existing:
+                done = {resume_key(json.loads(line)["url"], src) for line in existing if line.strip()}
+        c["existing_urls"] = len(done)
+        if limit == 0:
+            stats.stop = "limit"
+            return
+        with out.open("a", encoding="utf-8") as f:
+            for url in discover(fetcher, src):
+                key = resume_key(url, src)
+                if key in done:
+                    c["resume_skipped"] += 1
                     continue
-                cache_file.write_text(html, encoding="utf-8")
-            rec = extract(html, url, src)
-            if len(rec["text"]) < d["min_chars"]:
-                log.warning("teks terlalu pendek (%d), dilewati: %s", len(rec["text"]), url)
-                continue
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            f.flush()
-            n_new += 1
-            log.info("[%s] %d. %s (%d karakter)", name, n_new, rec["title"], len(rec["text"]))
-    log.info("[%s] selesai, %d artikel baru -> %s", name, n_new, out)
+                cache_file = cache / f"{hashlib.sha1(url.encode()).hexdigest()[:12]}.html"
+                if cache_file.exists():
+                    html = cache_file.read_text(encoding="utf-8")
+                    c["cache_hits"] += 1
+                else:
+                    try:
+                        html, _ = fetcher.fetch(url, "article")
+                    except FetchFailure as exc:
+                        c["article_failed_" + exc.reason] += 1
+                        log.warning("%s", exc)
+                        if exc.reason in ("http_429", "server_cooldown") or exc.reason.startswith("robots_http_"):
+                            stats.stop = exc.reason
+                            break
+                        continue
+                    cache_file.write_text(html, encoding="utf-8")
+                    c["downloaded"] += 1
+                try:
+                    rec = extract(html, url, src)
+                except MissingArticleBody as exc:
+                    c["extraction_errors"] += 1
+                    log.warning("Ekstraksi dilewati: %s (%s)", url, exc)
+                    continue
+                except Exception:
+                    c["extraction_errors"] += 1
+                    log.exception("Ekstraksi gagal: %s", url)
+                    raise
+                if not rec["title"] or not rec["text"]:
+                    c["missing_title_or_body"] += 1
+                    continue
+                if len(rec["text"]) < d["min_chars"]:
+                    c["too_short"] += 1
+                    continue
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                f.flush()
+                done.add(key)
+                c["saved"] += 1
+                if limit is not None and c["saved"] >= limit:
+                    stats.stop = "limit"
+                    break
+    except BaseException as exc:
+        stats.stop = f"interrupted_{type(exc).__name__}"
+        raise
+    finally:
+        fetcher.session.close()
+        summary = {"source": name, "limit": limit, "stop": stats.stop, "counts": dict(c),
+                   "responses": dict(stats.responses), "pages": stats.pages}
+        report.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        log.info("[%s] stop=%s counts=%s report=%s", name, stats.stop, dict(c), report)
 
 
 def main() -> None:
@@ -250,6 +401,8 @@ def main() -> None:
     ap.add_argument("--all", action="store_true")
     ap.add_argument("--limit", type=int, help="maks artikel baru per sumber (untuk uji)")
     args = ap.parse_args()
+    if args.limit is not None and args.limit < 0:
+        ap.error("--limit harus nol atau positif")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
     cfg = yaml.safe_load(Path(args.config).read_text(encoding="utf-8"))
