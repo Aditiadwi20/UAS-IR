@@ -7,3 +7,5 @@ data/raw/*
 !data/raw/.gitkeep
 data/raw_html/*
 !data/raw_html/.gitkeep
+data/crawl_reports/
+data/processed/

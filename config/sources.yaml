@@ -1,5 +1,5 @@
 defaults:
-  user_agent: "IRKampusBot/1.0 (tugas kuliah UPN Veteran Jatim; kontak: EMAIL_KALIAN@student.upnjatim.ac.id)"
+  user_agent: "IRKampusBot/1.0 (academic IR project; +https://github.com/Aditiadwi20/UAS-IR)"
   delay_seconds: 2.0
   timeout: 20
   retries: 3
@@ -13,28 +13,170 @@ sources:
     license_note: "Hak cipta dilindungi; digunakan untuk tugas kuliah non-komersial (verifikasi izin)"
     list_url_template: "https://rskemenkessurabaya.go.id/artikel-kesehatan?page={page}"
     start_page: 1
-    max_pages: 60              # berhenti otomatis jika halaman tidak punya link baru
+    max_pages: 60
+    max_stalled_pages: 2
     article_url_regex: '^https://rskemenkessurabaya\.go\.id/artikel-kesehatan/[^/?#]+$'
     title_selector: "h1"
-    content_selectors: ["article", "main", ".article-content", ".post-content"]
-    remove_selectors: ["nav", "footer", "header", "aside", "form", "script", "style", ".share", ".related"]
-    labels:                    # teks label -> nilai di node teks sesudahnya
+    content_selectors:
+      [
+        ".shortcut-card-wrapper",
+        ".article-content",
+        ".post-content",
+        "article",
+        "main",
+      ]
+    remove_selectors:
+      [
+        "nav",
+        "footer",
+        "header",
+        "aside",
+        "form",
+        "script",
+        "style",
+        ".share",
+        ".related",
+      ]
+    labels: # teks label -> nilai di node teks sesudahnya
       author: "Penulis Medis"
       reviewed: "Terakhir Direview"
     references_heading: '^\s*Referensi\s*$'
     drop_line_patterns:
-      - '^Daftar Isi Artikel$'
-      - '^Sembunyikan$'
-      - '^Pilih bagian yang ingin dibaca'
-      - '^Navigasi Artikel$'
-      - '^Bagikan:?$'
-      - '^Artikel Kesehatan Terbaru$'
-      - '^Penulis Medis$'
-      - '^Penyunting:'
-      - '^Terakhir Direview:'
+      - "^Daftar Isi Artikel$"
+      - "^Sembunyikan$"
+      - "^Pilih bagian yang ingin dibaca"
+      - "^Navigasi Artikel$"
+      - "^Bagikan:?$"
+      - "^Artikel Kesehatan Terbaru$"
+      - "^Penulis Medis$"
+      - "^Penyunting:"
+      - "^Terakhir Direview:"
 
-  # Contoh menambah sumber baru: salin blok di atas, ganti URL, regex, dan selector.
-  # who_id:
-  #   description: "..."
-  #   license_note: "CC BY-NC-SA 3.0 IGO"
-  #   list_url_template: "https://.../page/{page}"
+  keslan_kemenkes:
+    description: "Artikel Kesehatan Ditjen Kesehatan Lanjutan Kemenkes RI"
+    license_note: "Internal academic IR only; UU 28/2014 Pasal 44(1)(a), subject to attribution and reasonable interests; reuse license unverified"
+    list_url_template: "https://keslan.kemkes.go.id/Artikel/index/{page}"
+    start_page: 0
+    page_step: 4
+    max_pages: 1000
+    article_url_regex: '^https://keslan\.kemkes\.go\.id/view_artikel/\d+/[^/?#]+$'
+    title_selector: "h1.artikel-detail-title"
+    date_selector: ".artikel-detail-date"
+    author_selector: ".artikel-author-name"
+    content_selectors: [".artikel-detail-content"]
+    remove_selectors:
+      ["nav", "footer", "header", "aside", "form", "script", "style"]
+    references_heading: '^\s*(Referensi|Daftar Pustaka)\s*:?\s*$'
+
+  sardjito:
+    description: "Artikel Informasi Kesehatan RSUP Dr. Sardjito"
+    license_note: "Internal academic IR only; UU 28/2014 Pasal 44(1)(a), subject to attribution and reasonable interests; reuse license unverified"
+    list_url_template: "https://sardjito.go.id/sitemap.xml"
+    list_format: sitemap
+    max_pages: 1
+    equivalent_www_host: true
+    article_url_regex: '^https://(?:www\.)?sardjito\.go\.id/[a-z0-9]+(?:-[a-z0-9]+)+/?$'
+    discovery_path_regex: '(?i)^(?!.*(?:penandatanganan|akreditasi|grand-launching|workshop|seminar|bakti-sosial|memperingati|peringatan|kerjasama|kerja-sama|webinar|kunjungan|pengadaan|rekrutmen|lowongan|pengumuman|pelantikan|siaran-pers)).*(?:\b(?:gizi|makanan|nutrisi|obesitas|diabetes|menyusui|asi|bayi|stunting|hipertensi|kolesterol|jantung|stroke|kanker|tumor|infeksi|gejala|waspadai|pencegahan|pengobatan|pemeriksaan|kehamilan|imunisasi|vaksin|alergi|gangguan|penyakit|nyeri|vitamin|perawatan|sindrom|kenali|cegah|kenapa|mengapa|penanganan|tatalaksana|obat|gigi|mata|hati|ginjal|usus|asma|anemia|tuberkulosis|hepatitis|demam|dehidrasi|kesehatan)\b)'
+    title_selector: "main h1"
+    content_selectors: ["main .article-content"]
+    require_article_body: true
+    remove_selectors: ["script", "style", "nav", "form", "button"]
+    references_heading: '^\s*(Referensi|Daftar Pustaka)\s*:?\s*$'
+
+  kemkes_tips:
+    description: "Kanal Tips Kesehatan Kementerian Kesehatan RI"
+    license_note: "Internal academic IR only; UU 28/2014 Pasal 44(1)(a), subject to attribution and reasonable interests; reuse license unverified"
+    list_url_template: "https://kemkes.go.id/id/rss/article/tips-kesehatan"
+    list_format: rss
+    max_pages: 1
+    article_url_regex: '^https://kemkes\.go\.id/id/[a-z0-9]+(?:-[a-z0-9]+)+/?$'
+    title_selector: "h1.main-title"
+    content_selectors: [".isi-konten"]
+    require_article_body: true
+    remove_selectors: ["script", "style", "nav", "form", "button"]
+
+  dinkes_jakarta:
+    description: "Artikel kesehatan Dinas Kesehatan Provinsi DKI Jakarta"
+    license_note: "Internal academic IR only; UU 28/2014 Pasal 44(1)(a), subject to attribution and reasonable interests; reuse license unverified"
+    list_url_template: "https://dinkes.jakarta.go.id/berita/kategori/artikel/index/{page}"
+    max_pages: 40
+    article_link_selector: ".detail-berita h4 a[href]"
+    article_url_regex: '^https://dinkes\.jakarta\.go\.id/berita/read/[^/?#]+/?$'
+    title_selector: ".blog-content-box h4"
+    content_selectors: [".blog-content"]
+    require_article_body: true
+    remove_selectors: ["script", "style", "nav", "form", "button"]
+
+  dinkes_yogyakarta:
+    description: "Artikel kesehatan Dinas Kesehatan Kota Yogyakarta"
+    license_note: "Internal academic IR only; UU 28/2014 Pasal 44(1)(a), subject to attribution and reasonable interests; reuse license unverified"
+    list_url_template: "https://kesehatan.jogjakota.go.id/artikel/index/?page={page}"
+    max_pages: 35
+    max_stalled_pages: 12
+    article_url_regex: '^https://kesehatan\.jogjakota\.go\.id/artikel/id/\d+/[^/?#]+/?$'
+    discovery_path_regex: '^(?!.*(?:buletin|tren-mingguan|skdr|laporan|pengumuman|jadwal|lomba))'
+    title_selector: "h2.text-primary"
+    content_selectors: [".ck-content"]
+    require_article_body: true
+    remove_selectors: ["script", "style", "nav", "form", "button"]
+
+  rsud_jogja:
+    description: "Edukasi Kesehatan RSUD Kota Yogyakarta"
+    license_note: "Internal academic IR only; UU 28/2014 Pasal 44(1)(a), subject to attribution and reasonable interests; reuse license unverified"
+    list_url_template: "https://rumahsakitjogja.jogjakota.go.id/index.php/kabar/edukasi_kesehatan/{page}"
+    start_page: 0
+    page_step: 4
+    max_pages: 18
+    article_link_selector: ".news-section-grid .info a[href]"
+    article_url_regex: '^https://rumahsakitjogja\.jogjakota\.go\.id/kabar/detail_edukasi_kesehatan/[^/?#]+/?$'
+    title_selector: ".main-content-wrapper h3"
+    content_selectors: [".post-content-container"]
+    require_article_body: true
+    remove_selectors: ["script", "style", "nav", "form", "button"]
+
+  dinkes_palu:
+    description: "Artikel kesehatan Dinas Kesehatan Kota Palu"
+    license_note: "Internal academic IR only; UU 28/2014 Pasal 44(1)(a), subject to attribution and reasonable interests; reuse license unverified"
+    list_url_template: "https://dinkes.palukota.go.id/artikel?page={page}"
+    max_pages: 10
+    article_link_selector: "h2 a[href], h3 a[href]"
+    article_url_regex: '^https://dinkes\.palukota\.go\.id/artikel/[a-z0-9][a-z0-9-]+/?$'
+    discovery_path_regex: '^(?!.*(?:peraturan-daerah|daftar-tarif|pertemuan-pembentukan|pengumuman|jadwal|rekrutmen|seleksi))'
+    title_selector: "main h1"
+    content_selectors: ["main article"]
+    require_article_body: true
+    remove_selectors: ["script", "style", "nav", "form", "button"]
+
+  dinkes_kulonprogo:
+    description: "Artikel Dinas Kesehatan Kabupaten Kulon Progo"
+    license_note: "Internal academic IR only; UU 28/2014 Pasal 44(1)(a), subject to attribution and reasonable interests; reuse license unverified"
+    list_url_template: "https://dinkes.kulonprogokab.go.id/publikasi/berita?topic=6c486e54bc17a7d640f0eaffc92d8a2cdb7634e4c90fef801339a8948461d984&page={page}"
+    max_pages: 24
+    article_link_selector: 'section a.group[href^="/publikasi/detail/"]'
+    article_url_regex: '^https://dinkes\.kulonprogokab\.go\.id/publikasi/detail/[^/?#]+/?$'
+    discovery_path_regex: '^(?!.*(?:pengumuman|hasil-seleksi|pelatihan|rakor|rapat|pelantikan|pengadaan|laporan|anggaran|pengelolaan-keuangan|pertemuan|kunjungan))'
+    title_selector: "#profil-box h2"
+    content_selectors: ["#profil-box .prose .content", "#profil-box .prose"]
+    require_article_body: true
+    remove_selectors: ["script", "style", "nav", "form", "button"]
+
+  who_indonesia:
+    description: "Berita dan cerita feature bahasa Indonesia dari WHO Indonesia"
+    license_note: "WHO website terms of use: https://www.who.int/about/policies/terms-of-use"
+    list_url_template: "https://www.who.int/indonesia/id/news"
+    max_pages: 1
+    article_url_regex: '^https://www\.who\.int/indonesia/id/news/(?:detail|feature-stories/(?:item|detail))/[^/?#]+$'
+    title_selector: "h1"
+    content_selectors:
+      ["article.sf-detail-body-wrapper", ".sf-detail-body-wrapper"]
+    remove_selectors:
+      [
+        "nav",
+        "footer",
+        "header",
+        "aside",
+        "form",
+        "script",
+        "style",
+        ".sf-share",
+      ]
